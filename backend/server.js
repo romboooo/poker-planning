@@ -4,15 +4,22 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { Pool } = require('pg');
 
 const root = path.resolve(__dirname, '..');
 const port = Number(process.env.PORT) || 3000;
 const allowedOrigins = new Set((process.env.CORS_ALLOWED_ORIGINS || '')
 	.split(',').map((origin) => origin.trim()).filter(Boolean));
 const deck = new Set([0.5, 1, 2, 3, 5, 8, 13, 20, 40]);
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 
-// A single process keeps active rooms in memory; no database is required.
-const rooms = new Map();
+const schema = `
+CREATE TABLE IF NOT EXISTS rooms (
+  code TEXT PRIMARY KEY,
+  room_json JSONB NOT NULL,
+  created_at BIGINT NOT NULL
+);
+`;
 
 function sendJson(res, status, value, extraHeaders = {}) {
 	const body = JSON.stringify(value);
@@ -29,7 +36,8 @@ function corsHeaders(origin, req) {
 	if (!origin) return {};
 	const protoHeader = req.headers['x-forwarded-proto'];
 	const forwardedProto = String(protoHeader || (req.socket.encrypted ? 'https' : 'http')).split(',')[0].trim();
-	if (origin === `${forwardedProto}://${req.headers.host}`) return {};
+	const sameOrigin = `${forwardedProto}://${req.headers.host}`;
+	if (origin === sameOrigin) return {};
 	if (!allowedOrigins.has(origin)) return null;
 	return {
 		'Access-Control-Allow-Origin': origin,
@@ -125,90 +133,114 @@ function maybeFinishCountdown(room, now) {
 	}
 }
 
-function handleAction(payload) {
+async function transaction(callback) {
+	const client = await pool.connect();
+	try {
+		await client.query('BEGIN');
+		const result = await callback(client);
+		await client.query('COMMIT');
+		return result;
+	} catch (error) {
+		await client.query('ROLLBACK');
+		throw error;
+	} finally {
+		client.release();
+	}
+}
+
+async function handleAction(payload) {
 	const action = String(payload.action || '');
 	const now = Date.now();
 
 	if (action === 'create') {
 		const playerName = cleanName(payload.name);
 		const roomName = String(payload.room_name || '').trim().slice(0, 80) || 'Планирование';
-		const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 		for (let attempt = 0; attempt < 5; attempt++) {
+			const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 			const code = Array.from(crypto.randomBytes(6), (byte) => alphabet[byte % alphabet.length]).join('');
-			if (rooms.has(code)) continue;
 			const member = newMember(playerName, now);
 			const room = {
 				name: roomName, created_at: now, round: 1, task_url: '', revealed: false,
 				ready_at_ms: null, host_id: member.player.id, players: [member.player], code
 			};
-			rooms.set(code, room);
-			return { room: code, member: member.credentials, state: makeState(room, member.player.id, now) };
+			try {
+				await pool.query('INSERT INTO rooms (code, room_json, created_at) VALUES ($1, $2::jsonb, $3)', [code, JSON.stringify(room), now]);
+				return { room: code, member: member.credentials, state: makeState(room, member.player.id, now) };
+			} catch (error) {
+				if (error.code !== '23505') throw error;
+			}
 		}
 		throw Object.assign(new Error('Не удалось создать комнату. Попробуйте ещё раз.'), { status: 503 });
 	}
 
 	const code = String(payload.room || '').trim().toUpperCase();
 	if (!/^[A-Z0-9]{4,8}$/.test(code)) throw Object.assign(new Error('Проверьте код комнаты.'), { status: 400 });
-	const room = rooms.get(code);
-	if (!room) throw Object.assign(new Error('Комната не найдена. Проверьте код.'), { status: 404 });
-	maybeFinishCountdown(room, now);
 
-	if (action === 'join') {
-		const playerName = cleanName(payload.name);
-		const saved = room.players.find((player) => player.id === payload.member_id);
-		let credentials;
-		if (saved && payload.member_secret && saved.secret_hash === hashSecret(payload.member_secret)) {
-			saved.name = playerName;
-			saved.last_seen = now;
-			credentials = { id: saved.id, secret: String(payload.member_secret) };
+	return transaction(async (client) => {
+		const found = await client.query('SELECT room_json FROM rooms WHERE code = $1 FOR UPDATE', [code]);
+		if (!found.rowCount) throw Object.assign(new Error('Комната не найдена. Проверьте код.'), { status: 404 });
+		const room = found.rows[0].room_json;
+		maybeFinishCountdown(room, now);
+
+		if (action === 'join') {
+			const playerName = cleanName(payload.name);
+			const saved = room.players.find((player) => player.id === payload.member_id);
+			let credentials;
+			if (saved && payload.member_secret && saved.secret_hash === hashSecret(payload.member_secret)) {
+				saved.name = playerName;
+				saved.last_seen = now;
+				credentials = { id: saved.id, secret: String(payload.member_secret) };
+			} else {
+				const member = newMember(playerName, now);
+				room.players.push(member.player);
+				credentials = member.credentials;
+			}
+			await client.query('UPDATE rooms SET room_json = $2::jsonb WHERE code = $1', [code, JSON.stringify(room)]);
+			return { member: credentials, state: makeState(room, credentials.id, now) };
+		}
+
+		const member = room.players.find((player) => player.id === payload.member_id);
+		if (!member || !payload.member_secret || member.secret_hash !== hashSecret(payload.member_secret)) {
+			throw Object.assign(new Error('Не удалось войти в комнату. Введите имя ещё раз.'), { status: 401 });
+		}
+		member.last_seen = now;
+
+		if (action === 'state') {
+			// Polling also persists presence and completes the shared reveal countdown.
+		} else if (action === 'vote') {
+			if (room.revealed) throw Object.assign(new Error('Раунд уже открыт.'), { status: 409 });
+			const vote = payload.vote === null ? null : Number(payload.vote);
+			if (vote !== null && !deck.has(vote)) throw Object.assign(new Error('Выберите карту из колоды.'), { status: 400 });
+			member.vote = vote;
+			const everyoneVoted = room.players.length > 0 && room.players.every((player) => player.vote !== null && player.vote !== undefined);
+			room.ready_at_ms = everyoneVoted ? (room.ready_at_ms || now + 4000) : null;
+		} else if (action === 'set_task_url') {
+			if (room.host_id !== member.id) throw Object.assign(new Error('Ссылку может менять только ведущий.'), { status: 403 });
+			const taskUrl = String(payload.task_url || '').trim();
+			if (taskUrl && taskUrl.length > 2048) throw Object.assign(new Error('Ссылка слишком длинная.'), { status: 400 });
+			if (taskUrl) {
+				let parsed;
+				try { parsed = new URL(taskUrl); } catch { throw Object.assign(new Error('Укажите корректную ссылку.'), { status: 400 }); }
+				if (!['http:', 'https:'].includes(parsed.protocol)) throw Object.assign(new Error('Ссылка должна начинаться с http:// или https://.'), { status: 400 });
+			}
+			room.task_url = taskUrl;
+		} else if (action === 'reveal') {
+			if (room.host_id !== member.id) throw Object.assign(new Error('Открыть карты может только ведущий.'), { status: 403 });
+			room.revealed = true;
+			room.ready_at_ms = null;
+		} else if (action === 'reset') {
+			if (room.host_id !== member.id) throw Object.assign(new Error('Начать новый раунд может только ведущий.'), { status: 403 });
+			room.round = Number(room.round || 0) + 1;
+			room.revealed = false;
+			room.ready_at_ms = null;
+			room.players.forEach((player) => { player.vote = null; });
 		} else {
-			const member = newMember(playerName, now);
-			room.players.push(member.player);
-			credentials = member.credentials;
+			throw Object.assign(new Error('Неизвестное действие.'), { status: 400 });
 		}
-		return { member: credentials, state: makeState(room, credentials.id, now) };
-	}
 
-	const member = room.players.find((player) => player.id === payload.member_id);
-	if (!member || !payload.member_secret || member.secret_hash !== hashSecret(payload.member_secret)) {
-		throw Object.assign(new Error('Не удалось войти в комнату. Введите имя ещё раз.'), { status: 401 });
-	}
-	member.last_seen = now;
-
-	if (action === 'state') {
-		// Polling updates presence and completes the shared reveal countdown.
-	} else if (action === 'vote') {
-		if (room.revealed) throw Object.assign(new Error('Раунд уже открыт.'), { status: 409 });
-		const vote = payload.vote === null ? null : Number(payload.vote);
-		if (vote !== null && !deck.has(vote)) throw Object.assign(new Error('Выберите карту из колоды.'), { status: 400 });
-		member.vote = vote;
-		const everyoneVoted = room.players.length > 0 && room.players.every((player) => player.vote !== null && player.vote !== undefined);
-		room.ready_at_ms = everyoneVoted ? (room.ready_at_ms || now + 4000) : null;
-	} else if (action === 'set_task_url') {
-		if (room.host_id !== member.id) throw Object.assign(new Error('Ссылку может менять только ведущий.'), { status: 403 });
-		const taskUrl = String(payload.task_url || '').trim();
-		if (taskUrl && taskUrl.length > 2048) throw Object.assign(new Error('Ссылка слишком длинная.'), { status: 400 });
-		if (taskUrl) {
-			let parsed;
-			try { parsed = new URL(taskUrl); } catch { throw Object.assign(new Error('Укажите корректную ссылку.'), { status: 400 }); }
-			if (!['http:', 'https:'].includes(parsed.protocol)) throw Object.assign(new Error('Ссылка должна начинаться с http:// или https://.'), { status: 400 });
-		}
-		room.task_url = taskUrl;
-	} else if (action === 'reveal') {
-		if (room.host_id !== member.id) throw Object.assign(new Error('Открыть карты может только ведущий.'), { status: 403 });
-		room.revealed = true;
-		room.ready_at_ms = null;
-	} else if (action === 'reset') {
-		if (room.host_id !== member.id) throw Object.assign(new Error('Начать новый раунд может только ведущий.'), { status: 403 });
-		room.round = Number(room.round || 0) + 1;
-		room.revealed = false;
-		room.ready_at_ms = null;
-		room.players.forEach((player) => { player.vote = null; });
-	} else {
-		throw Object.assign(new Error('Неизвестное действие.'), { status: 400 });
-	}
-
-	return { state: makeState(room, member.id, now) };
+		await client.query('UPDATE rooms SET room_json = $2::jsonb WHERE code = $1', [code, JSON.stringify(room)]);
+		return { state: makeState(room, member.id, now) };
+	});
 }
 
 const staticFiles = {
@@ -237,7 +269,7 @@ const server = http.createServer(async (req, res) => {
 			if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
 				throw Object.assign(new Error('Ожидался JSON-объект.'), { status: 400 });
 			}
-			const result = handleAction(payload);
+			const result = await handleAction(payload);
 			return sendJson(res, 200, { ok: true, ...result }, headers || {});
 		} catch (error) {
 			const status = Number(error.status) || 500;
@@ -257,6 +289,16 @@ const server = http.createServer(async (req, res) => {
 	});
 });
 
-server.listen(port, '0.0.0.0', () => console.log(`Planning Poker listening on ${port}`));
-process.on('SIGTERM', () => server.close(() => process.exit(0)));
-process.on('SIGINT', () => server.close(() => process.exit(0)));
+async function start() {
+	if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required.');
+	await pool.query(schema);
+	server.listen(port, '0.0.0.0', () => console.log(`Planning Poker listening on ${port}`));
+}
+
+start().catch((error) => {
+	console.error('Could not start Planning Poker:', error.message);
+	process.exit(1);
+});
+
+process.on('SIGTERM', () => server.close(() => pool.end(() => process.exit(0))));
+process.on('SIGINT', () => server.close(() => pool.end(() => process.exit(0))));
